@@ -58,6 +58,10 @@ KOPYON_API = "https://api.kopyon.com/v5/binance-copy-trading"
 TZ = timezone(timedelta(hours=8))
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    # 多带单员：每次跑一轮会依次检查这里列出的所有人
+    #   [{"id": "5075281354358777856", "name": "熬鹰资本"}, ...]
+    # 留空时退回单人的 portfolio_id / trader_name
+    "traders": [],
     "portfolio_id": "",
     "trader_name": "熬鹰",
     "kopyon_key": "",
@@ -176,6 +180,32 @@ def load_config(path: Path) -> Dict[str, Any]:
     return cfg
 
 
+def effective_traders(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
+    """要监控的带单员列表。traders 优先，否则退回单人的 portfolio_id。"""
+    out: List[Dict[str, str]] = []
+    raw = cfg.get("traders") or []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                tid = str(item.get("id") or item.get("portfolioId") or "").strip()
+                name = str(item.get("name") or "").strip()
+            else:
+                tid, name = str(item or "").strip(), ""
+            if tid:
+                out.append({"id": tid, "name": name or tid[-6:]})
+
+    if not out:
+        pid = str(cfg.get("portfolio_id") or "").strip()
+        if pid:
+            out.append({"id": pid, "name": str(cfg.get("trader_name") or "带单员")})
+
+    # 同一 id 重复配置时只留一个
+    dedup: Dict[str, Dict[str, str]] = {}
+    for t in out:
+        dedup.setdefault(t["id"], t)
+    return list(dedup.values())
+
+
 def load_state() -> Dict[str, Any]:
     if STATE_PATH.exists():
         try:
@@ -248,22 +278,25 @@ def _kopyon_get(cfg: Dict[str, Any], route: str, params: Dict[str, Any]) -> Dict
     raise FetchError(f"{route} 请求失败：{last}")
 
 
-def fetch_orders(cfg: Dict[str, Any], limit: int = 50) -> List[Dict[str, Any]]:
-    data = _kopyon_get(cfg, "orderHistory", {"traderId": str(cfg["portfolio_id"]), "limit": limit})
+def fetch_orders(cfg: Dict[str, Any], limit: int = 50, trader_id: str = "") -> List[Dict[str, Any]]:
+    tid = str(trader_id or cfg.get("portfolio_id") or "")
+    data = _kopyon_get(cfg, "orderHistory", {"traderId": tid, "limit": limit})
     orders = data.get("orders")
     if not isinstance(orders, list):
         raise FetchError(f"orderHistory 里没有 orders：{str(data)[:120]}")
     return orders
 
 
-def fetch_closed(cfg: Dict[str, Any], limit: int = 20) -> List[Dict[str, Any]]:
-    data = _kopyon_get(cfg, "positionHistory", {"traderId": str(cfg["portfolio_id"]), "limit": limit})
+def fetch_closed(cfg: Dict[str, Any], limit: int = 20, trader_id: str = "") -> List[Dict[str, Any]]:
+    tid = str(trader_id or cfg.get("portfolio_id") or "")
+    data = _kopyon_get(cfg, "positionHistory", {"traderId": tid, "limit": limit})
     positions = data.get("positions")
     return positions if isinstance(positions, list) else []
 
 
-def fetch_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    return _kopyon_get(cfg, "traderProfile", {"traderId": str(cfg["portfolio_id"])})
+def fetch_profile(cfg: Dict[str, Any], trader_id: str = "") -> Dict[str, Any]:
+    tid = str(trader_id or cfg.get("portfolio_id") or "")
+    return _kopyon_get(cfg, "traderProfile", {"traderId": tid})
 
 
 # --------------------------------------------------------------------------- #
@@ -434,25 +467,57 @@ def push_wechat(cfg: Dict[str, Any], title: str, body: str) -> bool:
 # --------------------------------------------------------------------------- #
 
 
-def tick(cfg: Dict[str, Any], state: Dict[str, Any], init_only: bool = False) -> int:
-    trader = str(cfg.get("trader_name") or "带单员")
-    orders = fetch_orders(cfg)
+def _slot(state: Dict[str, Any], tid: str, name: str) -> Dict[str, Any]:
+    """取出（或新建）某个带单员的进度槽。"""
+    traders = state.setdefault("traders", {})
+    slot = traders.setdefault(tid, {"initialized": False, "seen_orders": []})
+    slot["name"] = name
+    if not isinstance(slot.get("seen_orders"), list):
+        slot["seen_orders"] = []
+    return slot
 
-    seen: List[str] = list(state.get("seen_orders") or [])
+
+def migrate_state(state: Dict[str, Any], traders: List[Dict[str, str]]) -> None:
+    """把只盯一个人的老 state 迁移成多人的结构，避免历史成交被重推一遍。"""
+    if not isinstance(state.get("traders"), dict):
+        state["traders"] = {}
+
+    legacy_seen = state.pop("seen_orders", None)
+    legacy_init = state.pop("initialized", None)
+    if (legacy_seen or legacy_init) and traders:
+        first = traders[0]["id"]
+        if first not in state["traders"]:
+            state["traders"][first] = {
+                "initialized": bool(legacy_init),
+                "seen_orders": list(legacy_seen or []),
+                "name": traders[0]["name"],
+            }
+
+
+def tick_one(
+    cfg: Dict[str, Any],
+    state: Dict[str, Any],
+    trader: Dict[str, str],
+    init_only: bool = False,
+) -> int:
+    """检查一个带单员，返回推送条数。"""
+    tid, name = trader["id"], trader["name"]
+    orders = fetch_orders(cfg, 50, tid)
+
+    slot = _slot(state, tid, name)
+    seen: List[str] = list(slot.get("seen_orders") or [])
     seen_set = set(seen)
 
-    # 老版本的 state 存的是持仓不是成交，seen_orders 会是空的。
-    # 这种情况当成第一次跑重建基线，否则会把 20 笔历史成交全推一遍。
-    if state.get("initialized") and not seen:
-        state["initialized"] = False
+    # 老结构里 initialized 为真但 seen 为空，说明存的是持仓不是成交，按首跑重建基线
+    if slot.get("initialized") and not seen:
+        slot["initialized"] = False
 
-    if not state.get("initialized") or init_only:
+    if not slot.get("initialized") or init_only:
         keys = [order_key(o) for o in orders]
-        state["seen_orders"] = keys[:300]
-        state["initialized"] = True
-        save_state(state)
-        log(f"基线已建立：已记录最近 {len(keys)} 笔成交，不推送")
-        for o in orders[:5]:
+        slot["seen_orders"] = keys[:300]
+        slot["initialized"] = True
+        log(f"[{name}] 基线已建立：已记录最近 {len(keys)} 笔成交，不推送")
+        for o in orders[:3]:
             kind = "开仓" if is_open_side(o) else "平仓"
             pside = "多" if str(o.get("positionSide")).upper() == "LONG" else "空"
             log(
@@ -463,7 +528,7 @@ def tick(cfg: Dict[str, Any], state: Dict[str, Any], init_only: bool = False) ->
 
     fresh = [o for o in orders if order_key(o) not in seen_set]
     if not fresh:
-        log("没有新成交")
+        log(f"[{name}] 没有新成交")
         return 0
 
     # 同币种同方向归组，避免分批建仓刷一串消息
@@ -484,10 +549,10 @@ def tick(cfg: Dict[str, Any], state: Dict[str, Any], init_only: bool = False) ->
     closed_map: Dict[str, List[Dict[str, Any]]] = {}
     if any(not is_open_side(g[0]) for g in groups):
         try:
-            for pos in fetch_closed(cfg):
+            for pos in fetch_closed(cfg, 20, tid):
                 closed_map.setdefault(str(pos.get("symbol")), []).append(pos)
         except FetchError as e:
-            log(f"平仓明细没取到（不影响提醒）：{e}")
+            log(f"[{name}] 平仓明细没取到（不影响提醒）：{e}")
 
     pushed = 0
     for g in groups:
@@ -502,27 +567,55 @@ def tick(cfg: Dict[str, Any], state: Dict[str, Any], init_only: bool = False) ->
             continue
         if not opening and not on.get("close", True):
             continue
-        title, body = build_message(g, trader, closed_map)
+        title, body = build_message(g, name, closed_map)
         log(f"推送：{title}")
         push_wechat(cfg, title, body)
         pushed += 1
 
-    state["seen_orders"] = (list(seen) + [order_key(o) for o in fresh])[-400:]
-    save_state(state)
-    log(f"新成交 {len(fresh)} 笔，合并 {len(groups)} 组，推送 {pushed} 条")
+    slot["seen_orders"] = (seen + [order_key(o) for o in fresh])[-400:]
+    log(f"[{name}] 新成交 {len(fresh)} 笔，合并 {len(groups)} 组，推送 {pushed} 条")
     return pushed
+
+
+def tick(cfg: Dict[str, Any], state: Dict[str, Any], init_only: bool = False) -> int:
+    traders = effective_traders(cfg)
+    if not traders:
+        raise FetchError("没有配置带单员：config.json 里的 traders 是空的")
+
+    migrate_state(state, traders)
+
+    total = 0
+    failed: List[str] = []
+    for trader in traders:
+        try:
+            total += tick_one(cfg, state, trader, init_only)
+        except FetchError as e:
+            failed.append(f"{trader['name']}: {e}")
+            log(f"[{trader['name']}] 抓取失败，本轮跳过：{e}")
+        except Exception as e:  # noqa: BLE001
+            failed.append(f"{trader['name']}: {e}")
+            log(f"[{trader['name']}] 未预期错误，本轮跳过：{e}")
+
+    save_state(state)
+
+    # 个别人失败不算事故，下一轮会补；全部失败才让这轮报错
+    if failed and len(failed) == len(traders):
+        raise FetchError("全部带单员都抓取失败：" + "; ".join(failed))
+    return total
 
 
 def cmd_test(cfg: Dict[str, Any]) -> None:
     """发一条测试消息，确认微信能收到。不读数据、不动 state。"""
-    trader = str(cfg.get("trader_name") or "带单员")
-    title = f"【测试】{trader} 提醒已开通"
+    traders = effective_traders(cfg)
+    names = "、".join(t["name"] for t in traders) or "带单员"
+    who = names if traders else "带单员"
+    title = f"【测试】共 {len(traders)} 人 提醒已开通" if traders else "【测试】提醒已开通"
     body = (
         f"✅ 推送通道正常\n"
-        f"监控对象：{trader}\n"
+        f"监控对象（{len(traders)} 人）：{who}\n"
         f"监控内容：开仓 / 平仓\n"
         f"频率：约 5 分钟检查一次\n\n"
-        f"以后他有新动作，你就会收到这样的消息。\n"
+        f"以后他们中有新动作，你就会收到这样的消息。\n"
         f"（这条是测试，忽略即可）"
     )
     log(f"发送测试消息：{title}")
@@ -534,42 +627,43 @@ def cmd_test(cfg: Dict[str, Any]) -> None:
 
 
 def cmd_probe(cfg: Dict[str, Any]) -> None:
-    pid = str(cfg.get("portfolio_id") or "").strip()
-    print(f"portfolioId = {pid or '(空)'}")
-    if not pid:
-        sys.exit("请先在 config.json 填 portfolio_id")
+    traders = effective_traders(cfg)
+    if not traders:
+        sys.exit("请先在 config.json 的 traders 里填带单员")
 
-    print("\n===== 1) 带单员身份 =====")
-    p = fetch_profile(cfg)
-    sd = p.get("sourceDetails") or {}
-    print(f"  昵称：{p.get('name')}")
-    print(f"  带单状态：{sd.get('status')}")
-    print(f"  公开持仓：{sd.get('positionsShared')}")
-    print(f"  跟单人数：{p.get('copiers')}/{p.get('maxCopiers')}")
+    print(f"共 {len(traders)} 位带单员\n")
+    bad = []
+    for i, t in enumerate(traders, 1):
+        tid, name = t["id"], t["name"]
+        print(f"===== {i}) {name}  {tid} =====")
+        try:
+            p = fetch_profile(cfg, tid)
+            real = p.get("name")
+            sd = p.get("sourceDetails") or {}
+            print(f"  昵称：{real}   带单状态：{sd.get('status')}   公开持仓：{sd.get('positionsShared')}")
+            print(f"  跟单：{p.get('copiers')}/{p.get('maxCopiers')}   规模：{p.get('aum')}")
 
-    print("\n===== 2) 最近成交（这就是提醒的数据源）=====")
-    orders = fetch_orders(cfg, limit=10)
-    print(f"  拿到 {len(orders)} 笔")
-    for o in orders[:8]:
-        kind = "开仓" if is_open_side(o) else "平仓"
-        pside = "多" if str(o.get("positionSide")).upper() == "LONG" else "空"
-        print(
-            f"  · {fmt_ts(o.get('createdAt'))}  {o.get('symbol')}  {kind}{pside}  "
-            f"{fmt_qty(float(o.get('quantity') or 0))} @ {fmt_price(float(o.get('price') or 0))}"
-        )
+            orders = fetch_orders(cfg, 5, tid)
+            print(f"  最近成交 {len(orders)} 笔：")
+            for o in orders[:3]:
+                kind = "开仓" if is_open_side(o) else "平仓"
+                pside = "多" if str(o.get("positionSide")).upper() == "LONG" else "空"
+                print(
+                    f"    · {fmt_ts(o.get('createdAt'))}  {o.get('symbol')}  {kind}{pside}  "
+                    f"{fmt_qty(float(o.get('quantity') or 0))} @ {fmt_price(float(o.get('price') or 0))}"
+                )
+            if real and real != name:
+                print(f"  ⚠️ 名字对不上：链接里是「{name}」，链上叫「{real}」")
+        except FetchError as e:
+            print(f"  ❌ 读不到：{e}")
+            bad.append(name)
+        print()
 
-    print("\n===== 3) 已平仓记录（用来补盈亏）=====")
-    closed = fetch_closed(cfg, limit=3)
-    print(f"  拿到 {len(closed)} 条")
-    for c in closed[:3]:
-        print(
-            f"  · {c.get('symbol')} {c.get('side')}  "
-            f"{fmt_price(float(c.get('entryPrice') or 0))} → {fmt_price(float(c.get('closePrice') or 0))}  "
-            f"盈亏 {fmt_pnl(float(c.get('grossPnl') or 0))}"
-        )
-
-    print("\n===== 结论 =====")
-    print("昵称是「熬鹰资本」→ 编号没抄错；有成交记录 → 提醒能跑起来。")
+    print("===== 结论 =====")
+    if bad:
+        print(f"以下带单员读不到数据，检查编号：{'、'.join(bad)}")
+    else:
+        print("全部可读 → 可以跑了。首次运行会给每个人建基线，不推送历史成交。")
 
 
 def main() -> None:
