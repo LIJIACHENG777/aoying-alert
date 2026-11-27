@@ -1,26 +1,12 @@
 {
-  "portfolio_id": "5075281354358777856",
-  "trader_name": "熬鹰",
-  "poll_interval_sec": 20,
-
-  "notify": {
-    "pushplus_token": "在这里填你的 PushPlus token",
-    "wxpusher_app_token": "",
-    "wxpusher_uids": [],
-    "wecom_webhook": "",
-    "serverchan_key": ""
-  },
-
-  "notify_on": {
-    "open": true,
-    "close": true,
-    "adjust": false
-  },
-
-  "watch_symbols": [],
-  "min_notional_usdt": 0,
-  "adjust_ratio": 0.2,
-  "timeout_sec": 15,
-  "retries": 2,
-  "proxy": ""
+  "traders": [
+    { "id": "5075281354358777856", "name": "熬鹰资本" },
+    { "id": "5221328836951983617", "name": "Eth孙满仓" },
+    { "id": "5311625849652452608", "name": "留学炒币" },
+    { "id": "5170016259600335617", "name": "爽翻天" }
+  ],
+  "notify_on": { "open": true, "close": true },
+  "merge_same_side": true,
+  "timeout_sec": 20,
+  "retries": 1
 }
